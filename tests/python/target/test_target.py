@@ -365,22 +365,44 @@ def test_target_features():
     assert not target_with_features.features.is_missing
 
 
+@pytest.mark.parametrize("backend", ["opencl", "vulkan"])
 @pytest.mark.parametrize("supported", [False, True])
-def test_target_from_device_preserves_cooperative_capabilities(supported):
-    names = ["supports_float16", "supports_qcom_cooperative_matrix"]
+def test_target_from_device_preserves_cooperative_capabilities(backend, supported):
+    names = (
+        ["supports_float16", "supports_qcom_cooperative_matrix"]
+        if backend == "opencl"
+        else [
+            "supports_float16",
+            "supports_int8",
+            "supports_int16",
+            "supports_int64",
+            "supports_8bit_buffer",
+            "supports_16bit_buffer",
+            "supports_storage_buffer_storage_class",
+            "supports_cooperative_matrix",
+            "supports_khr_cooperative_matrix",
+            "supports_workgroup_memory_explicit_layout",
+            "supports_workgroup_memory_explicit_layout_16bit_access",
+        ]
+    )
     capabilities = dict.fromkeys(names, supported)
+    if backend == "vulkan":
+        capabilities.update(
+            vulkan_api_version=(1 << 22) | (3 << 12),
+            max_spirv_version=0x10600 if supported else 0x10000,
+        )
     device = Mock(spec=tvm_tirx.runtime.Device)
-    device.dlpack_device_type.return_value = 4
+    device.dlpack_device_type.return_value = 4 if backend == "opencl" else 7
     device.exist = True
     device.max_threads_per_block = 1024
     device.max_shared_memory_per_block = 32768
-    device.warp_size = 1
+    device.warp_size = 1 if backend == "opencl" else 64
     device.get_attr.side_effect = lambda name: capabilities.get(name, False)
     target = Target.from_device(device)
     for name, value in capabilities.items():
         assert target.attrs[name] == value
     assert target.attrs["thread_warp_size"] == device.warp_size
-    assert list(target.keys) == ["opencl", "gpu"]
+    assert list(target.keys) == [backend, "gpu"]
 
 
 @pytest.mark.gpu

@@ -228,14 +228,43 @@ std::shared_ptr<VulkanPipeline> VulkanModuleObj::GetPipeline(size_t device_id,
   if (cp) {
     return cp;
   }
+  auto sit = internal_smap_.find(func_name);
+  TVM_FFI_ICHECK(sit != internal_smap_.end());
+  const auto& shader = sit->second;
+  TVM_FFI_CHECK(
+      shader.data.size() >= 5 && shader.data[1] <= device.device_properties.max_spirv_version,
+      ValueError)
+      << "Shader SPIR-V version exceeds the device's enabled SPIR-V support";
+  VkPipelineShaderStageCreateFlags stage_flags = 0;
+  if (shader.flag & (1U << ShaderMetaDataFlagMask::kUsesKHRCooperativeMatrix)) {
+    const auto& properties = device.device_properties;
+    TVM_FFI_CHECK(properties.supports_khr_cooperative_matrix, ValueError)
+        << "KHR cooperative matrices require enabled Vulkan memory model and full subgroups";
+    const auto local_size = shader.GetLocalSize();
+    TVM_FFI_CHECK(local_size[0] && local_size[1] && local_size[2], ValueError)
+        << "KHR cooperative matrix shaders require a constant nonzero LocalSize or LocalSizeId";
+    TVM_FFI_CHECK(properties.thread_warp_size && local_size[0] % properties.thread_warp_size == 0,
+                  ValueError)
+        << "KHR cooperative matrix LocalSize X must be a multiple of the device subgroup size";
+    TVM_FFI_CHECK(
+        local_size[0] <= properties.max_block_size_x &&
+            local_size[1] <= properties.max_block_size_y &&
+            local_size[2] <= properties.max_block_size_z &&
+            uint64_t(local_size[0]) * local_size[1] <= properties.max_num_threads / local_size[2],
+        ValueError)
+        << "KHR cooperative matrix LocalSize exceeds device workgroup limits";
+#ifdef TVM_VULKAN_KHR_COOPERATIVE_MATRIX
+    // VUID-RuntimeSpirv-OpTypeCooperativeMatrixKHR-10770: explicit full
+    // subgroups are required for SPIR-V versions before 1.6.
+    stage_flags = kRequireFullSubgroups;
+#endif
+  }
   // Create new pipeline
   auto pe = std::make_shared<VulkanPipeline>();
   {
     // create shader
-    auto sit = internal_smap_.find(func_name);
-    TVM_FFI_ICHECK(sit != internal_smap_.end());
-    pe->use_ubo = sit->second.flag & (1 << ShaderMetaDataFlagMask::kUseUBO);
-    const std::vector<uint32_t>& data = sit->second.data;
+    pe->use_ubo = shader.flag & (1 << ShaderMetaDataFlagMask::kUseUBO);
+    const std::vector<uint32_t>& data = shader.data;
     VkShaderModuleCreateInfo shader_cinfo;
     shader_cinfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     shader_cinfo.pNext = nullptr;
@@ -375,7 +404,7 @@ std::shared_ptr<VulkanPipeline> VulkanModuleObj::GetPipeline(size_t device_id,
   pipeline_cinfo.flags = 0;
   pipeline_cinfo.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
   pipeline_cinfo.stage.pNext = nullptr;
-  pipeline_cinfo.stage.flags = 0;
+  pipeline_cinfo.stage.flags = stage_flags;
   pipeline_cinfo.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
   pipeline_cinfo.stage.module = pe->shader;
   pipeline_cinfo.stage.pName = func_name.c_str();

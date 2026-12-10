@@ -41,6 +41,19 @@ def _detect_target_from_device(dev):
             "supports_storage_buffer_storage_class": dev.get_attr(
                 "supports_storage_buffer_storage_class"
             ),
+            "supports_cooperative_matrix": dev.get_attr("supports_cooperative_matrix"),
+            "supports_khr_cooperative_matrix": dev.get_attr("supports_khr_cooperative_matrix"),
+            "supports_qcom_cooperative_matrix_conversion": dev.get_attr(
+                "supports_qcom_cooperative_matrix_conversion"
+            ),
+            "supports_workgroup_memory_explicit_layout": dev.get_attr(
+                "supports_workgroup_memory_explicit_layout"
+            ),
+            "supports_workgroup_memory_explicit_layout_16bit_access": dev.get_attr(
+                "supports_workgroup_memory_explicit_layout_16bit_access"
+            ),
+            "vulkan_api_version": dev.get_attr("vulkan_api_version"),
+            "max_spirv_version": dev.get_attr("max_spirv_version"),
         }
     )
 

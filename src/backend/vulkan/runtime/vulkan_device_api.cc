@@ -226,6 +226,18 @@ ffi::Any VulkanDeviceAPI::GetAttr(Device dev, const ffi::String& name) {
   if (name == "supports_cooperative_matrix") {
     return prop.supports_cooperative_matrix;
   }
+  if (name == "supports_khr_cooperative_matrix") {
+    return prop.supports_khr_cooperative_matrix;
+  }
+  if (name == "supports_qcom_cooperative_matrix_conversion") {
+    return prop.supports_qcom_cooperative_matrix_conversion;
+  }
+  if (name == "supports_workgroup_memory_explicit_layout") {
+    return prop.supports_workgroup_memory_explicit_layout;
+  }
+  if (name == "supports_workgroup_memory_explicit_layout_16bit_access") {
+    return prop.supports_workgroup_memory_explicit_layout_16bit_access;
+  }
 
   if (name == "device_type") {
     return prop.device_type;

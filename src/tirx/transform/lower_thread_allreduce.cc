@@ -727,6 +727,17 @@ class ThreadAllreduceBuilder final : public StmtExprMutator {
     }
     // in warp synchronization.
     if (reduce_align > 1) {
+      if (target_->kind->name == "vulkan") {
+        // Vulkan subgroup barriers must be reached by every invocation in the subgroup.
+        // Shrinking the active half also keeps each step's reads and writes disjoint.
+        while (reduce_align > 1) {
+          reduce_align = reduce_align >> 1;
+          seq.emplace_back(If(reduce_index < reduce_align, freduce(reduce_align)));
+          seq.emplace_back(SyncThread("warp"));
+        }
+        seq.emplace_back(SyncThread("shared"));
+        return SeqStmt(seq);
+      }
       PrimExpr in_warp_cond = reduce_index < (reduce_align >> 1);
 
       std::vector<Stmt> in_warp_seq;

@@ -1421,6 +1421,7 @@ def gpu_construct_coopmat_qcom(fragment, m, n, k, src_array, *, ty=None, loc=UNK
 
     Notes
     -----
+    Vulkan requires KHR cooperative matrices and QCOM cooperative matrix conversion.
     OpenCL requires QCOM cooperative matrices and QCOM cooperative matrix conversion.
     OpenCL also requires ``thread_warp_size=64`` and rejects three-lane vector arrays.
     The conversion does not specify a load/store memory layout.

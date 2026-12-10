@@ -71,10 +71,39 @@ VulkanDeviceProperties::VulkanDeviceProperties(const VulkanInstance& instance,
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
   VkPhysicalDeviceShaderFloat16Int8Features float16_int8 = {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
+#ifdef VK_KHR_maintenance4
+  VkPhysicalDeviceMaintenance4FeaturesKHR maintenance4 = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR};
+#endif
+#ifdef VK_NV_cooperative_matrix
+  VkPhysicalDeviceCooperativeMatrixFeaturesNV coop_nv = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV};
+#endif
+#ifdef TVM_VULKAN_KHR_COOPERATIVE_MATRIX
+  VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_khr = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+  VkPhysicalDeviceVulkanMemoryModelFeaturesKHR memory_model = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES_KHR};
+  SubgroupSizeControlFeatures subgroup_control = {kSubgroupSizeControlFeaturesType};
+#ifdef VK_QCOM_cooperative_matrix_conversion
+  VkPhysicalDeviceCooperativeMatrixConversionFeaturesQCOM coop_qcom = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_CONVERSION_FEATURES_QCOM};
+#endif
+#endif
+#ifdef VK_KHR_workgroup_memory_explicit_layout
+  VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR workgroup_layout = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
+#endif
 
   // Set up linked list for feature query
   {
     void** pp_next = &features.pNext;
+#ifdef VK_KHR_maintenance4
+    if (properties.properties.apiVersion >= VK_MAKE_VERSION(1, 3, 0)) {
+      *pp_next = &maintenance4;
+      pp_next = &maintenance4.pNext;
+    }
+#endif
     if (device.HasExtension("VK_KHR_8bit_storage")) {
       *pp_next = &storage_8bit;
       pp_next = &storage_8bit.pNext;
@@ -87,6 +116,40 @@ VulkanDeviceProperties::VulkanDeviceProperties(const VulkanInstance& instance,
       *pp_next = &float16_int8;
       pp_next = &float16_int8.pNext;
     }
+#ifdef VK_NV_cooperative_matrix
+    if (device.HasExtension("VK_NV_cooperative_matrix")) {
+      *pp_next = &coop_nv;
+      pp_next = &coop_nv.pNext;
+    }
+#endif
+#ifdef TVM_VULKAN_KHR_COOPERATIVE_MATRIX
+    if (device.HasExtension("VK_KHR_cooperative_matrix")) {
+      *pp_next = &coop_khr;
+      pp_next = &coop_khr.pNext;
+    }
+    if (properties.properties.apiVersion >= VK_API_VERSION_1_2 ||
+        device.HasExtension("VK_KHR_vulkan_memory_model")) {
+      *pp_next = &memory_model;
+      pp_next = &memory_model.pNext;
+    }
+    if (properties.properties.apiVersion >= VK_MAKE_VERSION(1, 3, 0) ||
+        device.HasExtension("VK_EXT_subgroup_size_control")) {
+      *pp_next = &subgroup_control;
+      pp_next = &subgroup_control.pNext;
+    }
+#ifdef VK_QCOM_cooperative_matrix_conversion
+    if (device.HasExtension("VK_QCOM_cooperative_matrix_conversion")) {
+      *pp_next = &coop_qcom;
+      pp_next = &coop_qcom.pNext;
+    }
+#endif
+#endif
+#ifdef VK_KHR_workgroup_memory_explicit_layout
+    if (device.HasExtension("VK_KHR_workgroup_memory_explicit_layout")) {
+      *pp_next = &workgroup_layout;
+      pp_next = &workgroup_layout.pNext;
+    }
+#endif
   }
 
   if (instance.HasExtension("VK_KHR_get_physical_device_properties2")) {
@@ -137,7 +200,23 @@ VulkanDeviceProperties::VulkanDeviceProperties(const VulkanInstance& instance,
 
   supports_integer_dot_product = device.HasExtension("VK_KHR_shader_integer_dot_product");
 
-  supports_cooperative_matrix = device.HasExtension("VK_NV_cooperative_matrix");
+#ifdef VK_NV_cooperative_matrix
+  supports_cooperative_matrix = coop_nv.cooperativeMatrix;
+#endif
+#ifdef VK_KHR_workgroup_memory_explicit_layout
+  supports_workgroup_memory_explicit_layout = workgroup_layout.workgroupMemoryExplicitLayout;
+  supports_workgroup_memory_explicit_layout_16bit_access =
+      supports_workgroup_memory_explicit_layout &&
+      workgroup_layout.workgroupMemoryExplicitLayout16BitAccess;
+#endif
+#ifdef TVM_VULKAN_KHR_COOPERATIVE_MATRIX
+  supports_khr_cooperative_matrix = coop_khr.cooperativeMatrix && memory_model.vulkanMemoryModel &&
+                                    subgroup_control.computeFullSubgroups && subgroup.subgroupSize;
+#ifdef VK_QCOM_cooperative_matrix_conversion
+  supports_qcom_cooperative_matrix_conversion =
+      supports_khr_cooperative_matrix && coop_qcom.cooperativeMatrixConversion;
+#endif
+#endif
 
   // The check of VK_SHADER_STAGE_COMPUTE_BIT isn't technically
   // needed, since it will be set so long at least one queue has
@@ -148,12 +227,9 @@ VulkanDeviceProperties::VulkanDeviceProperties(const VulkanInstance& instance,
 
   max_num_threads = properties.properties.limits.maxComputeWorkGroupInvocations;
 
-  // Even if we can't query it, warp size must be at least 1.
-  // thread_warp_size = std::max(subgroup.subgroupSize, 1U);
-  // vulkan's subgroup may not directly map to warp and atm
-  // can cause issues in softmax allreduce in NVidia GPU
-  // disable warp setting to be safe.
-  thread_warp_size = 1U;
+  // Cooperative conversions need the actual fixed subgroup size. Preserve the
+  // historical default elsewhere (subgroup-based softmax reductions differ on NV).
+  thread_warp_size = supports_khr_cooperative_matrix ? subgroup.subgroupSize : 1U;
 
   max_block_size_x = properties.properties.limits.maxComputeWorkGroupSize[0];
   max_block_size_y = properties.properties.limits.maxComputeWorkGroupSize[1];
@@ -220,6 +296,12 @@ VulkanDeviceProperties::VulkanDeviceProperties(const VulkanInstance& instance,
   } else if (vulkan_api_version >= VK_API_VERSION_1_1) {
     max_spirv_version = 0x10300;
   }
+#ifdef VK_KHR_maintenance4
+  // LocalSizeId requires maintenance4 to be queried and enabled, even in 1.3.
+  if (vulkan_api_version >= VK_MAKE_VERSION(1, 3, 0) && maintenance4.maintenance4) {
+    max_spirv_version = 0x10600;
+  }
+#endif
 }
 
 VulkanDescriptorTemplateKHRFunctions::VulkanDescriptorTemplateKHRFunctions(VkDevice device) {
@@ -452,8 +534,21 @@ std::vector<const char*> VulkanDevice::SelectEnabledExtensions() const {
                                                "VK_KHR_get_memory_requirements2",
                                                "VK_KHR_dedicated_allocation",
                                                "VK_KHR_spirv_1_4",
-                                               "VK_KHR_shader_integer_dot_product",
-                                               "VK_NV_cooperative_matrix"};
+                                               "VK_KHR_shader_integer_dot_product"};
+#ifdef VK_NV_cooperative_matrix
+  optional_extensions.push_back("VK_NV_cooperative_matrix");
+#endif
+#ifdef TVM_VULKAN_KHR_COOPERATIVE_MATRIX
+  optional_extensions.push_back("VK_KHR_cooperative_matrix");
+  optional_extensions.push_back("VK_KHR_vulkan_memory_model");
+  optional_extensions.push_back("VK_EXT_subgroup_size_control");
+#ifdef VK_QCOM_cooperative_matrix_conversion
+  optional_extensions.push_back("VK_QCOM_cooperative_matrix_conversion");
+#endif
+#endif
+#ifdef VK_KHR_workgroup_memory_explicit_layout
+  optional_extensions.push_back("VK_KHR_workgroup_memory_explicit_layout");
+#endif
 
   uint32_t device_extension_prop_count;
   VULKAN_CALL(vkEnumerateDeviceExtensionProperties(physical_device_, nullptr,
@@ -481,6 +576,62 @@ void VulkanDevice::CreateVkDevice(const VulkanInstance& instance) {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
 
   void** pp_next = &enabled_features.pNext;
+#ifdef VK_KHR_maintenance4
+  VkPhysicalDeviceMaintenance4FeaturesKHR maintenance4 = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES_KHR};
+  if (device_properties.max_spirv_version >= 0x10600) {
+    maintenance4.maintenance4 = VK_TRUE;
+    *pp_next = &maintenance4;
+    pp_next = &maintenance4.pNext;
+  }
+#endif
+#ifdef VK_NV_cooperative_matrix
+  VkPhysicalDeviceCooperativeMatrixFeaturesNV coop_nv = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV};
+  if (device_properties.supports_cooperative_matrix) {
+    coop_nv.cooperativeMatrix = VK_TRUE;
+    *pp_next = &coop_nv;
+    pp_next = &coop_nv.pNext;
+  }
+#endif
+#ifdef TVM_VULKAN_KHR_COOPERATIVE_MATRIX
+  VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_khr = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+  VkPhysicalDeviceVulkanMemoryModelFeaturesKHR memory_model = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES_KHR};
+  SubgroupSizeControlFeatures subgroup_control = {kSubgroupSizeControlFeaturesType};
+  if (device_properties.supports_khr_cooperative_matrix) {
+    coop_khr.cooperativeMatrix = VK_TRUE;
+    *pp_next = &coop_khr;
+    pp_next = &coop_khr.pNext;
+    memory_model.vulkanMemoryModel = VK_TRUE;
+    *pp_next = &memory_model;
+    pp_next = &memory_model.pNext;
+    subgroup_control.computeFullSubgroups = VK_TRUE;
+    *pp_next = &subgroup_control;
+    pp_next = &subgroup_control.pNext;
+  }
+#ifdef VK_QCOM_cooperative_matrix_conversion
+  VkPhysicalDeviceCooperativeMatrixConversionFeaturesQCOM coop_qcom = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_CONVERSION_FEATURES_QCOM};
+  if (device_properties.supports_qcom_cooperative_matrix_conversion) {
+    coop_qcom.cooperativeMatrixConversion = VK_TRUE;
+    *pp_next = &coop_qcom;
+    pp_next = &coop_qcom.pNext;
+  }
+#endif
+#endif
+#ifdef VK_KHR_workgroup_memory_explicit_layout
+  VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR workgroup_layout = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_FEATURES_KHR};
+  if (device_properties.supports_workgroup_memory_explicit_layout) {
+    workgroup_layout.workgroupMemoryExplicitLayout = VK_TRUE;
+    workgroup_layout.workgroupMemoryExplicitLayout16BitAccess =
+        device_properties.supports_workgroup_memory_explicit_layout_16bit_access;
+    *pp_next = &workgroup_layout;
+    pp_next = &workgroup_layout.pNext;
+  }
+#endif
   bool needs_float16_int8 = false;
 
   if (device_properties.supports_float16) {

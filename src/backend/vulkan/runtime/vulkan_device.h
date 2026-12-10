@@ -89,6 +89,10 @@ struct VulkanDeviceProperties {
   bool supports_dedicated_allocation{false};
   bool supports_integer_dot_product{false};
   bool supports_cooperative_matrix{false};
+  bool supports_khr_cooperative_matrix{false};
+  bool supports_qcom_cooperative_matrix_conversion{false};
+  bool supports_workgroup_memory_explicit_layout{false};
+  bool supports_workgroup_memory_explicit_layout_16bit_access{false};
   uint32_t supported_subgroup_operations{0};
   uint32_t max_num_threads{1};
   uint32_t thread_warp_size{1};

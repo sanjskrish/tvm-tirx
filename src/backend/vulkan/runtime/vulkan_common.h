@@ -41,7 +41,26 @@ static constexpr const int kVulkanMaxNumDevice = 8;
 const int kMaxPushConstantsBytes = 128;
 
 /*! \brief A mask used when we attach additional information to shaders */
-enum ShaderMetaDataFlagMask { kUseUBO = 0 };
+enum ShaderMetaDataFlagMask { kUseUBO = 0, kUsesKHRCooperativeMatrix = 1 };
+
+// Keep the existing runtime usable with SDKs predating cooperative matrices.
+#if defined(VK_KHR_cooperative_matrix) && defined(VK_KHR_vulkan_memory_model) && \
+    (defined(VK_VERSION_1_3) ||                                                  \
+     (defined(VK_EXT_subgroup_size_control) && VK_EXT_SUBGROUP_SIZE_CONTROL_SPEC_VERSION >= 2))
+#define TVM_VULKAN_KHR_COOPERATIVE_MATRIX 1
+#if defined(VK_VERSION_1_3)
+using SubgroupSizeControlFeatures = VkPhysicalDeviceSubgroupSizeControlFeatures;
+constexpr auto kSubgroupSizeControlFeaturesType =
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+constexpr auto kRequireFullSubgroups = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+#else
+using SubgroupSizeControlFeatures = VkPhysicalDeviceSubgroupSizeControlFeaturesEXT;
+constexpr auto kSubgroupSizeControlFeaturesType =
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES_EXT;
+constexpr auto kRequireFullSubgroups =
+    VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT_EXT;
+#endif
+#endif
 
 inline const char* VKGetErrorString(VkResult error) {
   switch (error) {

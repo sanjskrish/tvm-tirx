@@ -62,6 +62,7 @@ enum ValueKind {
   kNormal,
   kConstant,
   kVectorPtr,
+  kArrayPtr,
   kStructArrayPtr,
   kPushConstantPtr,
   kFunction,
@@ -173,6 +174,11 @@ class InstrBuilder {
     data_.push_back(v.id);
     return *this;
   }
+  /*! \brief Append a variable-length sequence of value operands. */
+  InstrBuilder& Add(const std::vector<Value>& values) {
+    for (const auto& value : values) Add(value);
+    return *this;
+  }
   /*!
    * \brief Add v to end of instruction.
    * \param v The type to be appended to the instruction.
@@ -277,10 +283,11 @@ class IRBuilder {
   /*!
    * \brief Initialize the codegen based on a specific feature set.
    *
-   * \param support The features in SPIRV that are supported by the
-   * target device.
+   * \param support The features in SPIRV that are supported by the target device.
+   * \param use_workgroup_explicit_layout Whether to collect Workgroup allocations into one
+   * explicit-layout block.
    */
-  explicit IRBuilder(const SPIRVSupport& support);
+  explicit IRBuilder(const SPIRVSupport& support, bool use_workgroup_explicit_layout);
 
   /*! \brief Initialize header */
   void InitHeader();
@@ -306,6 +313,12 @@ class IRBuilder {
    * \return The finalized binary instruction.
    */
   std::vector<uint32_t> Finalize();
+
+  /*! \return Explicit-layout Workgroup block size, including alignment padding. */
+  uint64_t WorkgroupMemoryBytesUsed() const {
+    uint64_t alignment = workgroup_root_alignment_;
+    return (workgroup_memory_bytes_used_ + alignment - 1) & ~(alignment - 1);
+  }
 
   /*!
    * \brief Create new label
@@ -445,7 +458,8 @@ class IRBuilder {
    * \param dtype The data type.
    * \return The corresponding spirv type.
    */
-  SType GetSType(const tvm::PrimType& dtype, uint32_t row = 0, uint32_t col = 0);
+  SType GetSType(const tvm::PrimType& dtype, uint32_t row = 0, uint32_t col = 0,
+                 uint32_t use = UINT32_MAX);
   /*!
    * \brief Get the pointer type that points to value_type
    * \param value_type.
@@ -453,6 +467,8 @@ class IRBuilder {
    * \return The corresponding spirv type.
    */
   SType GetPointerType(const SType& value_type, spv::StorageClass storage_class);
+  /*! \brief Get an undecorated fixed-size array type for composite values. */
+  SType GetArrayType(const SType& value_type, uint32_t num_elems);
   /*!
    * \brief Get a struct{ value_type[num_elems] } type.
    * \param value_type the content value type.
@@ -657,11 +673,15 @@ class IRBuilder {
   Value GetConst_(const SType& dtype, const uint64_t* pvalue);
 
   // declare type
-  SType DeclareType(const PrimType& dtype, uint32_t row = 0, uint32_t col = 0);
+  SType DeclareType(const PrimType& dtype, uint32_t row = 0, uint32_t col = 0,
+                    uint32_t use = UINT32_MAX);
 
   // Declare the appropriate SPIR-V capabilities and extensions to use
   // this data type.
   void AddCapabilityFor(const PrimType& dtype);
+
+  /*! \brief Emit the single deferred explicit-layout Workgroup block. */
+  void FinalizeWorkgroupBlock();
 
   /*! \brief SPIRV-related capabilities of the target
    *
@@ -670,6 +690,16 @@ class IRBuilder {
    * reference as the CodeGenSPIRV will live longer.
    */
   const SPIRVSupport& spirv_support_;
+  bool use_workgroup_explicit_layout_{false};
+
+  struct WorkgroupAllocation {
+    SType inner_struct_type;
+    uint32_t offset;
+  };
+  std::vector<WorkgroupAllocation> workgroup_allocations_;
+  Value workgroup_root_;
+  uint64_t workgroup_memory_bytes_used_{0};
+  uint32_t workgroup_root_alignment_{1};
 
   /*! \brief internal instruction builder  */
   InstrBuilder ib_;
@@ -719,6 +749,8 @@ class IRBuilder {
   Value push_const_;
   /*! \brief map from type code to the type */
   std::unordered_map<uint64_t, SType> pod_type_tbl_;
+  /*! \brief Undecorated arrays used as composite values. */
+  std::map<std::pair<uint32_t, uint32_t>, SType> array_type_tbl_;
   /*! \brief map from value to array type */
   std::map<std::tuple<uint32_t, uint32_t, bool>, SType> struct_array_type_tbl_;
   /*! \brief map from value to its pointer type */

@@ -193,8 +193,6 @@ class CodeGenSPIRV : public tvm::ExprFunctor<spirv::Value(const Expr&)>,
     spv::StorageClass sclass;
   };
 
-  // Reset the state so it works for a new function.
-  void InitFuncState();
   // Get the thread index
   spirv::Value GetThreadIndex(const PrimVar& var, const ffi::String& thread_tag,
                               const PrimExpr& extent);

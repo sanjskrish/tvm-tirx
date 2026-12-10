@@ -37,7 +37,8 @@ PrimType AsPrimType(const SType& type) { return type.type.as_or_throw<PrimType>(
 
 // implementations
 
-IRBuilder::IRBuilder(const SPIRVSupport& support) : spirv_support_(support) {}
+IRBuilder::IRBuilder(const SPIRVSupport& support, bool use_workgroup_explicit_layout)
+    : spirv_support_(support), use_workgroup_explicit_layout_(use_workgroup_explicit_layout) {}
 
 void IRBuilder::InitHeader() {
   TVM_FFI_ICHECK_EQ(header_.size(), 0U);
@@ -46,7 +47,8 @@ void IRBuilder::InitHeader() {
   // Preserve TVM's historical SPIR-V 1.0 output for targets below 1.4.
   // SPIR-V 1.4 changed the OpEntryPoint interface contract, so newer
   // explicitly requested targets must carry their actual version.
-  header_.push_back(spirv_support_.max_spirv_version >= 0x00010400
+  header_.push_back(spirv_support_.supports_khr_cooperative_matrix ||
+                            spirv_support_.max_spirv_version >= 0x00010400
                         ? spirv_support_.max_spirv_version
                         : 0x00010000);
 
@@ -69,15 +71,31 @@ void IRBuilder::InitHeader() {
   }
 #endif
 
-  if (spirv_support_.supports_cooperative_matrix) {
+  if (spirv_support_.supports_khr_cooperative_matrix) {
+#ifdef TVM_SPIRV_KHR_COOPERATIVE_MATRIX
+    capabilities_used_.insert(spv::CapabilityCooperativeMatrixKHR);
+    extensions_used_.insert("SPV_KHR_cooperative_matrix");
+    capabilities_used_.insert(spv::CapabilityVulkanMemoryModel);
+    extensions_used_.insert("SPV_KHR_vulkan_memory_model");
+#endif
+  } else if (spirv_support_.supports_cooperative_matrix) {
     capabilities_used_.insert(spv::CapabilityCooperativeMatrixNV);
     extensions_used_.insert("SPV_NV_cooperative_matrix");
   }
 
+  if (spirv_support_.supports_qcom_cooperative_matrix_conversion) {
+#ifdef TVM_SPIRV_QCOM_COOPERATIVE_MATRIX_CONVERSION
+    capabilities_used_.insert(spv::CapabilityCooperativeMatrixConversionQCOM);
+    extensions_used_.insert("SPV_QCOM_cooperative_matrix_conversion");
+#endif
+  }
+
   // memory model
-  ib_.Begin(spv::OpMemoryModel)
-      .AddSeq(spv::AddressingModelLogical, spv::MemoryModelGLSL450)
-      .Commit(&entry_);
+  auto memory_model = spv::MemoryModelGLSL450;
+#ifdef TVM_SPIRV_KHR_COOPERATIVE_MATRIX
+  if (spirv_support_.supports_khr_cooperative_matrix) memory_model = spv::MemoryModelVulkan;
+#endif
+  ib_.Begin(spv::OpMemoryModel).AddSeq(spv::AddressingModelLogical, memory_model).Commit(&entry_);
   this->InitPreDefs();
 }
 
@@ -97,6 +115,7 @@ void IRBuilder::InitPreDefs() {
 }
 
 std::vector<uint32_t> IRBuilder::Finalize() {
+  FinalizeWorkgroupBlock();
   std::vector<uint32_t> data;
   // Index for upper bound of id numbers.
   const int kBoundLoc = 3;
@@ -121,15 +140,48 @@ std::vector<uint32_t> IRBuilder::Finalize() {
   return data;
 }
 
-SType IRBuilder::GetSType(const PrimType& dtype, uint32_t row, uint32_t col) {
-  if (dtype == PrimType::Int(32)) {
-    return t_int32_;
-  } else if (dtype == PrimType::Bool()) {
-    return t_bool_;
-  } else if (dtype == PrimType::Float(32)) {
-    return t_fp32_;
-  } else if (dtype == PrimType::UInt(32)) {
-    return t_uint32_;
+void IRBuilder::FinalizeWorkgroupBlock() {
+  if (workgroup_allocations_.empty()) return;
+
+#ifdef TVM_SPIRV_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT
+  SType root_type;
+  root_type.id = id_counter_++;
+  root_type.type = PtrType::VoidPtrType();
+  ib_.Begin(spv::OpTypeStruct).Add(root_type);
+  for (const auto& allocation : workgroup_allocations_) ib_.Add(allocation.inner_struct_type);
+  ib_.Commit(&global_);
+
+  for (uint32_t i = 0; i < workgroup_allocations_.size(); ++i) {
+    ib_.Begin(spv::OpMemberDecorate)
+        .AddSeq(root_type, i, spv::DecorationOffset, workgroup_allocations_[i].offset)
+        .Commit(&decorate_);
+  }
+  this->Decorate(spv::OpDecorate, root_type, spv::DecorationBlock);
+
+  SType root_ptr_type = GetPointerType(root_type, spv::StorageClassWorkgroup);
+  workgroup_root_.stype = root_ptr_type;
+  ib_.Begin(spv::OpVariable)
+      .AddSeq(root_ptr_type, workgroup_root_, spv::StorageClassWorkgroup)
+      .Commit(&global_);
+  capabilities_used_.insert(spv::CapabilityWorkgroupMemoryExplicitLayoutKHR);
+  capabilities_used_.insert(spv::CapabilityWorkgroupMemoryExplicitLayout16BitAccessKHR);
+  extensions_used_.insert("SPV_KHR_workgroup_memory_explicit_layout");
+#else
+  TVM_FFI_THROW(InternalError) << "Explicit Workgroup layout requested without header support";
+#endif
+}
+
+SType IRBuilder::GetSType(const PrimType& dtype, uint32_t row, uint32_t col, uint32_t use) {
+  if (row == 0 && col == 0) {
+    if (dtype == PrimType::Int(32)) {
+      return t_int32_;
+    } else if (dtype == PrimType::Bool()) {
+      return t_bool_;
+    } else if (dtype == PrimType::Float(32)) {
+      return t_fp32_;
+    } else if (dtype == PrimType::UInt(32)) {
+      return t_uint32_;
+    }
   }
   uint64_t type_key;
   type_key = static_cast<uint32_t>(dtype.code());
@@ -138,15 +190,20 @@ SType IRBuilder::GetSType(const PrimType& dtype, uint32_t row, uint32_t col) {
     TVM_FFI_ICHECK((row == 0) && (col == 0));
     type_key |= static_cast<uint32_t>(dtype.lanes()) << 16U;
   } else {
+    TVM_FFI_CHECK(row < 256 && col < 256, ValueError) << "Cooperative matrix dimensions exceed 255";
     type_key |= static_cast<uint64_t>(row) << 32U;
     type_key |= static_cast<uint64_t>(col) << 40U;
+    if (spirv_support_.supports_khr_cooperative_matrix) {
+      TVM_FFI_ICHECK_LE(use, 2U);
+      type_key |= static_cast<uint64_t>(use) << 48U;
+    }
   }
 
   auto it = pod_type_tbl_.find(type_key);
   if (it != pod_type_tbl_.end()) {
     return it->second;
   }
-  SType t = DeclareType(dtype, row, col);
+  SType t = DeclareType(dtype, row, col, use);
   pod_type_tbl_[type_key] = t;
   return t;
 }
@@ -166,6 +223,21 @@ SType IRBuilder::GetPointerType(const SType& value_type, spv::StorageClass stora
   ib_.Begin(spv::OpTypePointer).AddSeq(t, storage_class, value_type).Commit(&global_);
   pointer_type_tbl_[key] = t;
   return t;
+}
+
+SType IRBuilder::GetArrayType(const SType& value_type, uint32_t num_elems) {
+  TVM_FFI_ICHECK_GT(num_elems, 0U);
+  auto key = std::make_pair(value_type.id, num_elems);
+  auto it = array_type_tbl_.find(key);
+  if (it != array_type_tbl_.end()) return it->second;
+  SType type;
+  type.id = id_counter_++;
+  type.type = PtrType::VoidPtrType();
+  type.element_type_id = value_type.id;
+  Value length = UIntImm(GetSType(PrimType::UInt(32)), num_elems);
+  ib_.Begin(spv::OpTypeArray).AddSeq(type, value_type, length).Commit(&global_);
+  array_type_tbl_[key] = type;
+  return type;
 }
 
 SType IRBuilder::GetStructArrayType(const SType& value_type, uint32_t num_elems,
@@ -225,6 +297,9 @@ SType IRBuilder::GetStructArrayType(const SType& value_type, uint32_t num_elems,
 }
 
 Value IRBuilder::StructArrayAccess(const SType& res_type, Value buffer, Value index) {
+  if (buffer.flag == kArrayPtr) {
+    return MakeValue(spv::OpInBoundsAccessChain, res_type, buffer, index);
+  }
   TVM_FFI_ICHECK(buffer.flag == kStructArrayPtr);
   return MakeValue(spv::OpInBoundsAccessChain, res_type, buffer, const_i32_zero_, index);
 }
@@ -374,6 +449,17 @@ void IRBuilder::StartFunction(const Value& func) {
 
 void IRBuilder::SetLocalSize(const Value& func, uint32_t local_size[3]) {
   TVM_FFI_ICHECK_EQ(func.flag, kFunction);
+  if (spirv_support_.max_spirv_version >= 0x00010600) {
+    // SPIR-V 1.6 uses ID operands. Keep these ordinary constants, not
+    // specialization constants, so runtime subgroup checks can resolve them.
+    Value x = UIntImm(t_uint32_, local_size[0]);
+    Value y = UIntImm(t_uint32_, local_size[1]);
+    Value z = UIntImm(t_uint32_, local_size[2]);
+    ib_.Begin(spv::OpExecutionModeId)
+        .AddSeq(func, spv::ExecutionModeLocalSizeId, x, y, z)
+        .Commit(&exec_mode_);
+    return;
+  }
   ib_.Begin(spv::OpExecutionMode)
       .AddSeq(func, spv::ExecutionModeLocalSize, local_size[0], local_size[1], local_size[2])
       .Commit(&exec_mode_);
@@ -382,9 +468,65 @@ void IRBuilder::SetLocalSize(const Value& func, uint32_t local_size[3]) {
 Value IRBuilder::Allocate(const SType& value_type, uint32_t num_elems,
                           spv::StorageClass storage_class) {
   TVM_FFI_ICHECK_NE(num_elems, 0U);
-  SType sarr_type = GetStructArrayType(value_type, num_elems, false);
+  if (use_workgroup_explicit_layout_ && storage_class == spv::StorageClassWorkgroup) {
+    PrimType primitive_type = AsPrimType(value_type);
+    TVM_FFI_CHECK(primitive_type != PrimType::Bool(), ValueError)
+        << "Boolean values in an explicit-layout Workgroup block are not supported";
+    TVM_FFI_CHECK(primitive_type.bits() >= 8 && primitive_type.bits() % 8 == 0, ValueError)
+        << "Sub-byte values in an explicit-layout Workgroup block are not supported";
+    TVM_FFI_CHECK(primitive_type.bits() != 8, ValueError)
+        << "8-bit values in an explicit-layout Workgroup block are not supported";
+
+    SType array_type;
+    array_type.id = id_counter_++;
+    array_type.type = PtrType::VoidPtrType();
+    array_type.element_type_id = value_type.id;
+    Value length = UIntImm(GetSType(PrimType::UInt(32)), num_elems);
+    ib_.Begin(spv::OpTypeArray).AddSeq(array_type, value_type, length).Commit(&global_);
+    uint32_t scalar_bytes = primitive_type.bits() / 8;
+    uint32_t alignment = scalar_bytes * (primitive_type.lanes() == 1   ? 1
+                                         : primitive_type.lanes() == 2 ? 2
+                                                                       : 4);
+    uint32_t stride = scalar_bytes * primitive_type.lanes();
+    stride = (stride + alignment - 1) & ~(alignment - 1);
+    uint64_t offset = (workgroup_memory_bytes_used_ + alignment - 1) & ~(uint64_t{alignment} - 1);
+    uint64_t allocation_bytes = uint64_t{stride} * num_elems;
+    uint32_t root_alignment = std::max(workgroup_root_alignment_, alignment);
+    TVM_FFI_CHECK(offset <= UINT32_MAX && allocation_bytes <= UINT32_MAX - offset &&
+                      offset + allocation_bytes <= UINT32_MAX - (root_alignment - 1),
+                  ValueError)
+        << "Explicit-layout Workgroup block exceeds the 32-bit SPIR-V layout limit";
+    workgroup_memory_bytes_used_ = offset + allocation_bytes;
+    workgroup_root_alignment_ = root_alignment;
+    this->Decorate(spv::OpDecorate, array_type, spv::DecorationArrayStride, stride);
+
+    SType inner_struct_type;
+    inner_struct_type.id = id_counter_++;
+    inner_struct_type.type = PtrType::VoidPtrType();
+    inner_struct_type.element_type_id = value_type.id;
+    ib_.Begin(spv::OpTypeStruct).AddSeq(inner_struct_type, array_type).Commit(&global_);
+    ib_.Begin(spv::OpMemberDecorate)
+        .AddSeq(inner_struct_type, 0, spv::DecorationOffset, 0)
+        .Commit(&decorate_);
+
+    if (workgroup_root_.id == 0) {
+      workgroup_root_ = NewValue(SType(), kNormal);
+      entry_point_interface_.push_back(workgroup_root_);
+    }
+    uint32_t member = workgroup_allocations_.size();
+    workgroup_allocations_.push_back({inner_struct_type, static_cast<uint32_t>(offset)});
+    SType inner_ptr_type = GetPointerType(inner_struct_type, spv::StorageClassWorkgroup);
+    Value val =
+        MakeValue(spv::OpAccessChain, inner_ptr_type, workgroup_root_, IntImm(t_int32_, member));
+    val.flag = kStructArrayPtr;
+    return val;
+  }
+  bool implicit_workgroup = storage_class == spv::StorageClassWorkgroup;
+  // Implicit Workgroup arrays need no wrapper; Adreno loses element zero with one.
+  SType sarr_type = implicit_workgroup ? GetArrayType(value_type, num_elems)
+                                       : GetStructArrayType(value_type, num_elems, false);
   SType ptr_type = GetPointerType(sarr_type, storage_class);
-  Value val = NewValue(ptr_type, kStructArrayPtr);
+  Value val = NewValue(ptr_type, implicit_workgroup ? kArrayPtr : kStructArrayPtr);
   if (storage_class == spv::StorageClassFunction) {
     ib_.Begin(spv::OpVariable).AddSeq(ptr_type, val, storage_class).Commit(&func_header_);
   } else {
@@ -513,10 +655,10 @@ Value IRBuilder::GetConst_(const SType& dtype, const uint64_t* pvalue) {
   return ret;
 }
 
-SType IRBuilder::DeclareType(const PrimType& dtype, uint32_t row, uint32_t col) {
+SType IRBuilder::DeclareType(const PrimType& dtype, uint32_t row, uint32_t col, uint32_t use) {
   AddCapabilityFor(dtype);
 
-  if (dtype.lanes() == 1) {
+  if (dtype.lanes() == 1 && row == 0 && col == 0) {
     SType t;
     t.id = id_counter_++;
     t.type = dtype;
@@ -542,12 +684,38 @@ SType IRBuilder::DeclareType(const PrimType& dtype, uint32_t row, uint32_t col) 
       TVM_FFI_ICHECK((row == 0) && (col == 0));
       ib_.Begin(spv::OpTypeVector).AddSeq(t, base_type, dtype.lanes()).Commit(&global_);
     } else {
-      Value v_row = GetSpecConst(GetSType(PrimType::UInt(32)), row);
-      Value v_col = GetSpecConst(GetSType(PrimType::UInt(32)), col);
+      // QCOM array lengths must be provably equal to the matrix dimensions.
+      Value v_row = spirv_support_.supports_khr_cooperative_matrix
+                        ? UIntImm(GetSType(PrimType::UInt(32)), row)
+                        : GetSpecConst(GetSType(PrimType::UInt(32)), row);
+      Value v_col = spirv_support_.supports_khr_cooperative_matrix
+                        ? UIntImm(GetSType(PrimType::UInt(32)), col)
+                        : GetSpecConst(GetSType(PrimType::UInt(32)), col);
       Value scope = UIntImm(GetSType(PrimType::UInt(32)), spv::ScopeSubgroup);
-      ib_.Begin(spv::OpTypeCooperativeMatrixNV)
-          .AddSeq(t, base_type, scope, v_row, v_col)
-          .Commit(&global_);
+      TVM_FFI_CHECK(spirv_support_.supports_khr_cooperative_matrix ||
+                        spirv_support_.supports_cooperative_matrix,
+                    ValueError)
+          << "Target does not support cooperative matrices";
+      if (spirv_support_.supports_khr_cooperative_matrix) {
+#ifdef TVM_SPIRV_KHR_COOPERATIVE_MATRIX
+        bool floating = dtype.MatchesCode(DLDataTypeCode::kDLFloat) &&
+                        (dtype.bits() == 16 || dtype.bits() == 32);
+        bool integer =
+            dtype.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+            dtype.bits() == (use == spv::CooperativeMatrixUseMatrixAccumulatorKHR ? 32 : 8);
+        TVM_FFI_CHECK(floating || integer, ValueError)
+            << "KHR cooperative matrices support FP16/FP32 or 8-bit integer inputs with 32-bit "
+               "accumulators";
+        Value matrix_use = UIntImm(GetSType(PrimType::UInt(32)), use);
+        ib_.Begin(spv::OpTypeCooperativeMatrixKHR)
+            .AddSeq(t, base_type, scope, v_row, v_col, matrix_use)
+            .Commit(&global_);
+#endif
+      } else {
+        ib_.Begin(spv::OpTypeCooperativeMatrixNV)
+            .AddSeq(t, base_type, scope, v_row, v_col)
+            .Commit(&global_);
+      }
     }
     return t;
   }
@@ -787,7 +955,16 @@ Value IRBuilder::GetCompositeConst(const SType& ele_stype, const SType& composit
   if (it != composite_const_tbl_.end()) {
     return it->second;
   }
-  spirv::Value const_val = FloatImm(ele_stype, dval);
+  PrimType element_type = AsPrimType(ele_stype);
+  spirv::Value const_val;
+  if (element_type.MatchesCode(DLDataTypeCode::kDLFloat)) {
+    const_val = FloatImm(ele_stype, dval);
+  } else if (element_type.MatchesCode(DLDataTypeCode::kDLInt)) {
+    const_val = IntImm(ele_stype, static_cast<int64_t>(dval));
+  } else {
+    TVM_FFI_ICHECK(element_type.MatchesCode(DLDataTypeCode::kDLUInt));
+    const_val = UIntImm(ele_stype, static_cast<uint64_t>(dval));
+  }
   Value new_val = NewValue(composite_stype, kNormal);
   ib_.Begin(spv::OpConstantComposite).AddSeq(composite_stype, new_val, const_val);
   ib_.Commit(&global_);

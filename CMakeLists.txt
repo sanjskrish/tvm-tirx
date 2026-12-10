@@ -79,6 +79,8 @@ tvm_tirx_option(TVM_TIRX_USE_OPENCL_EXTN_QCOM BOOL OFF "Enable Qualcomm OpenCL e
 
 # Vulkan
 tvm_tirx_option(TVM_TIRX_USE_VULKAN STRING OFF "Build with Vulkan (OFF, ON, or SDK path)")
+tvm_tirx_option(TVM_TIRX_USE_VULKAN_QCOM_COOPERATIVE_MATRIX BOOL OFF
+  "Require QCOM cooperative matrix conversion support in Vulkan builds")
 tvm_tirx_option(TVM_TIRX_USE_KHRONOS_SPIRV STRING OFF "Use Khronos SPIR-V tools (OFF or install path)")
 tvm_tirx_option(TVM_TIRX_USE_SPIRV_KHR_INTEGER_DOT_PRODUCT BOOL OFF "Enable SPIR-V integer dot product")
 

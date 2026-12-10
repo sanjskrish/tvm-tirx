@@ -109,6 +109,30 @@ const VarObj* AsBufferVarObj(const Expr& expr) {
   return nullptr;
 }
 
+class Workgroup16BitAllocationFinder : public tirx::StmtExprVisitor {
+ public:
+  bool Find(const Stmt& stmt) {
+    Visit(stmt);
+    return found_;
+  }
+
+ private:
+  ffi::Optional<VisitInterrupt> Visit_(const BindObj* op) final {
+    if (const auto* call = op->value.as<CallObj>();
+        call && call->op.same_as(tirx::alloc_tensor_op())) {
+      TensorType type = call->ty_args[0].as_or_throw<TensorType>();
+      static const auto shared = runtime::MemoryScope::Get("shared");
+      static const auto shared_dyn = runtime::MemoryScope::Get("shared.dyn");
+      if ((type->scope == shared || type->scope == shared_dyn) && type->dtype->dtype.bits == 16) {
+        found_ = true;
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  bool found_{false};
+};
+
 }  // namespace
 
 CodeGenSPIRV::CodeGenSPIRV(Target target) : spirv_support_(target) {}
@@ -116,7 +140,26 @@ CodeGenSPIRV::CodeGenSPIRV(Target target) : spirv_support_(target) {}
 runtime::SPIRVShader CodeGenSPIRV::BuildFunction(const Function& f, const std::string& name) {
   TVM_FFI_CHECK(!f->GetAttr(tvm::attr::kDeclaration).value_or(false), ValueError)
       << "Kernel code generation requires a function body";
-  this->InitFuncState();
+  // Explicit layout is an optional target feature, not implied by the SPIR-V version.
+  const bool use_workgroup_explicit_layout =
+      spirv_support_.supports_khr_cooperative_matrix &&
+      spirv_support_.supports_workgroup_memory_explicit_layout &&
+      spirv_support_.supports_workgroup_memory_explicit_layout_16bit_access &&
+      spirv_support_.max_spirv_version >= 0x00010400 &&
+      Workgroup16BitAllocationFinder().Find(f->body);
+#ifndef TVM_SPIRV_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT
+  TVM_FFI_CHECK(!use_workgroup_explicit_layout, ValueError)
+      << "Workgroup memory explicit layout is not supported by the build's SPIR-V headers";
+#endif
+  thread_extents_.clear();
+  std::fill(workgroup_size_, workgroup_size_ + 3, 1);
+  var_map_.clear();
+  storage_info_.clear();
+  analyzer_ = sym::Analyzer();
+  builder_ = std::make_unique<spirv::IRBuilder>(spirv_support_, use_workgroup_explicit_layout);
+  builder_->InitHeader();
+  shared_memory_bytes_used_ = 0;
+  fragment_info_.clear();
   TVM_FFI_ICHECK(f->HasNonzeroAttr(tvm::tirx::attr::kNoAlias.name))
       << "SPIRV only takes restricted memory model";
   std::vector<Var> pod_args;
@@ -179,14 +222,20 @@ runtime::SPIRVShader CodeGenSPIRV::BuildFunction(const Function& f, const std::s
     }
   }
   this->Dispatch(f->body);
+  if (spirv_support_.supports_khr_cooperative_matrix && !fragment_info_.empty()) {
+    shader.flag |= 1 << runtime::vulkan::ShaderMetaDataFlagMask::kUsesKHRCooperativeMatrix;
+  }
   builder_->SetLocalSize(func_ptr, workgroup_size_);
   builder_->MakeInst(spv::OpReturn);
   builder_->MakeInst(spv::OpFunctionEnd);
 
   builder_->CommitKernelFunction(func_ptr, name);
 
-  TVM_FFI_ICHECK_LE(shared_memory_bytes_used_, spirv_support_.max_shared_memory_per_block)
-      << "Vulkan shader " << name << " uses " << shared_memory_bytes_used_
+  uint64_t shared_memory_bytes_used = use_workgroup_explicit_layout
+                                          ? builder_->WorkgroupMemoryBytesUsed()
+                                          : shared_memory_bytes_used_;
+  TVM_FFI_ICHECK_LE(shared_memory_bytes_used, spirv_support_.max_shared_memory_per_block)
+      << "Vulkan shader " << name << " uses " << shared_memory_bytes_used
       << " bytes of shared memory, "
       << "but target supports only " << spirv_support_.max_shared_memory_per_block << " bytes.  "
       << "If the device supports this allocation, "
@@ -195,18 +244,6 @@ runtime::SPIRVShader CodeGenSPIRV::BuildFunction(const Function& f, const std::s
 
   shader.data = builder_->Finalize();
   return shader;
-}
-
-void CodeGenSPIRV::InitFuncState() {
-  thread_extents_.clear();
-  std::fill(workgroup_size_, workgroup_size_ + 3, 1);
-  var_map_.clear();
-  storage_info_.clear();
-  analyzer_ = sym::Analyzer();
-  builder_.reset(new spirv::IRBuilder(spirv_support_));
-  builder_->InitHeader();
-  shared_memory_bytes_used_ = 0;
-  fragment_info_.clear();
 }
 
 spirv::Value CodeGenSPIRV::GetThreadIndex(const PrimVar& var, const ffi::String& thread_tag,
@@ -253,6 +290,12 @@ spirv::Value CodeGenSPIRV::CreateStorageSync(const CallObj* op) {
   } else {
     TVM_FFI_THROW(InternalError) << "Do not support sync " << sync;
   }
+
+#ifdef TVM_SPIRV_KHR_COOPERATIVE_MATRIX
+  if (spirv_support_.supports_khr_cooperative_matrix) {
+    memory_semantics |= spv::MemorySemanticsMakeAvailableMask | spv::MemorySemanticsMakeVisibleMask;
+  }
+#endif
 
   auto type_int = builder_->GetSType(PrimType::Int(32));
   builder_->MakeInst(spv::OpControlBarrier, builder_->IntImm(type_int, sync_scope),
@@ -522,17 +565,36 @@ spirv::Value CodeGenSPIRV::Dispatch_(const CallObj* op) {
   static const Op gpu_load_matrix_sync_op = Op::Get("tirx.gpu_load_matrix_sync");
   static const Op gpu_mma_sync_op = Op::Get("tirx.gpu_mma_sync");
   static const Op gpu_store_matrix_sync_op = Op::Get("tirx.gpu_store_matrix_sync");
+  static const Op construct_qcom_op = Op::Get("tirx.gpu_construct_coopmat_qcom");
+  static const Op deconstruct_qcom_op = Op::Get("tirx.gpu_deconstruct_coopmat_qcom");
 
   if (op->op.same_as(gpu_fill_fragment_op)) {
     TVM_FFI_ICHECK_EQ(op->args.size(), 6U);
     const VarObj* buffer_node = AsBufferVarObj(op->args[0]);
     TVM_FFI_ICHECK(buffer_node && fragment_info_.count(buffer_node));
     PrimType ele_dtype = GetElementDataType(buffer_node);
-    TVM_FFI_ICHECK(ele_dtype.MatchesCode(DLDataTypeCode::kDLFloat))
-        << "Only floating point fragment accumulator is supported";
     spirv::SType ele_stype = builder_->GetSType(ele_dtype);
     spirv::SType& fragment_type = fragment_info_[buffer_node].stype;
-    double init = static_cast<uint64_t>(AsFloatImmObj(op->args[5])->value);
+    double init;
+    if (ele_dtype.MatchesCode(DLDataTypeCode::kDLFloat)) {
+      init = AsFloatImmObj(op->args[5])->value;
+    } else {
+      TVM_FFI_CHECK(ele_dtype.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                        ele_dtype.bits() <= 32 && op->args[5].as<IntImmObj>(),
+                    ValueError)
+          << "Integer fragments require an integer constant initializer of at most 32 bits";
+      int64_t value = AsIntImmObj(op->args[5])->value.as<int64_t>().value();
+      int64_t minimum = ele_dtype.MatchesCode(DLDataTypeCode::kDLInt)
+                            ? -(int64_t{1} << (ele_dtype.bits() - 1))
+                            : 0;
+      int64_t maximum =
+          (int64_t{1} << (ele_dtype.MatchesCode(DLDataTypeCode::kDLInt) ? ele_dtype.bits() - 1
+                                                                        : ele_dtype.bits())) -
+          1;
+      TVM_FFI_CHECK(value >= minimum && value <= maximum, ValueError)
+          << "Fragment initializer is outside its component type range";
+      init = static_cast<double>(value);
+    }
     PrimExpr prim_index = op->args[4].as_or_throw<PrimExpr>();
     spirv::Value init_val = builder_->GetCompositeConst(ele_stype, fragment_type, init);
     spirv::SType ptr_type =
@@ -543,6 +605,98 @@ spirv::Value CodeGenSPIRV::Dispatch_(const CallObj* op) {
     builder_->MakeInst(spv::OpStore, ptr, init_val, spv::MemoryAccessMaskNone);
     return spirv::Value();
 
+  } else if (op->op.same_as(construct_qcom_op) || op->op.same_as(deconstruct_qcom_op)) {
+    TVM_FFI_CHECK(spirv_support_.supports_qcom_cooperative_matrix_conversion, ValueError)
+        << "Target does not support QCOM cooperative matrix conversion";
+#ifdef TVM_SPIRV_QCOM_COOPERATIVE_MATRIX_CONVERSION
+    TVM_FFI_ICHECK_EQ(op->args.size(), 5U);
+    const bool construct = op->op.same_as(construct_qcom_op);
+    const VarObj* fragment = AsBufferVarObj(op->args[0]);
+    const VarObj* array = AsBufferVarObj(op->args[4]);
+    TVM_FFI_CHECK(fragment && fragment_info_.count(fragment) && array && storage_info_.count(array),
+                  ValueError)
+        << "QCOM conversion requires a fragment and a local array";
+    const auto& info = fragment_info_.at(fragment);
+    const auto matrix_b = runtime::MemoryScope::Get("wmma.matrix_b");
+    const auto accumulator = runtime::MemoryScope::Get("wmma.accumulator");
+    int m = AsIntImmObj(op->args[1])->value.as<int>().value();
+    int n = AsIntImmObj(op->args[2])->value.as<int>().value();
+    int k = AsIntImmObj(op->args[3])->value.as<int>().value();
+    auto dim = GetWmmaFragmentDimSize(info.shape, info.scope);
+    TVM_FFI_CHECK(m > 0 && n > 0 && k > 0 && dim.first == (info.scope == matrix_b ? k : m) &&
+                      dim.second == (info.scope == accumulator || info.scope == matrix_b ? n : k),
+                  ValueError)
+        << "QCOM conversion shape does not match the fragment";
+    PrimType dtype = GetElementDataType(array);
+    PrimType scalar_dtype = dtype.WithLanes(1);
+    TVM_FFI_CHECK(scalar_dtype == GetElementDataType(fragment) &&
+                      ((scalar_dtype.MatchesCode(DLDataTypeCode::kDLFloat) &&
+                        (scalar_dtype.bits() == 16 || scalar_dtype.bits() == 32)) ||
+                       (scalar_dtype.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                        scalar_dtype.bits() == (info.scope == accumulator ? 32 : 8))),
+                  ValueError)
+        << "QCOM conversion requires matching FP16/FP32 or 8-bit integer input/32-bit accumulator "
+           "array and fragment types";
+    // A and accumulator invocations supply rows; B invocations supply columns.
+    int length = info.scope == matrix_b ? dim.first : dim.second;
+    TVM_FFI_CHECK(info.scope == accumulator || length == 256 / dtype.bits(), ValueError)
+        << "QCOM matrix A/B conversion requires K=16 for FP16, K=8 for FP32, or K=32 for INT8";
+    TVM_FFI_CHECK(
+        (info.scope == matrix_b ? dim.second : dim.first) <= spirv_support_.subgroup_size &&
+            (info.scope != accumulator || dim.second <= spirv_support_.subgroup_size),
+        ValueError)
+        << "QCOM conversion matrix dimensions exceed thread_warp_size";
+    TVM_FFI_CHECK(length % dtype.lanes() == 0, ValueError)
+        << "QCOM conversion array length must be divisible by its vector width";
+    const auto* array_ty = array->ty.as<TensorTypeObj>();
+    TVM_FFI_CHECK(array_ty && array_ty->shape.size() == 1 &&
+                      array_ty->scope == runtime::MemoryScope::Get("local"),
+                  ValueError)
+        << "QCOM conversion requires a flat local tensor";
+    const auto* extent = array_ty->shape[0].as<IntImmObj>();
+    TVM_FFI_CHECK(extent && extent->value.as<int64_t>().value() >= length / dtype.lanes(),
+                  ValueError)
+        << "QCOM conversion array is too small";
+    auto scalar_type = builder_->GetSType(scalar_dtype);
+    auto component_type = builder_->GetSType(dtype);
+    auto array_type = builder_->GetArrayType(scalar_type, length);
+    auto component_ptr_type = builder_->GetPointerType(component_type, spv::StorageClassFunction);
+    auto fragment_ptr_type = builder_->GetPointerType(info.stype, info.sclass);
+    auto zero = builder_->IntImm(builder_->GetSType(PrimType::Int(32)), 0);
+    auto fragment_ptr = builder_->StructArrayAccess(fragment_ptr_type, var_map_.at(fragment), zero);
+    spirv::Value extracted;
+    if (!construct) {
+      auto value = builder_->MakeValue(spv::OpLoad, info.stype, fragment_ptr);
+      extracted = builder_->MakeValue(spv::OpCompositeExtractCoopMatQCOM, array_type, value);
+    }
+    std::vector<spirv::Value> elements;
+    for (int i = 0; i < length / dtype.lanes(); ++i) {
+      auto index = builder_->IntImm(builder_->GetSType(PrimType::Int(32)), i);
+      auto ptr = builder_->StructArrayAccess(component_ptr_type, var_map_.at(array), index);
+      if (construct) {
+        auto value = builder_->MakeValue(spv::OpLoad, component_type, ptr);
+        for (int j = 0; j < dtype.lanes(); ++j) {
+          elements.push_back(dtype.lanes() == 1 ? value
+                                                : builder_->MakeValue(spv::OpCompositeExtract,
+                                                                      scalar_type, value, j));
+        }
+      } else {
+        std::vector<spirv::Value> lanes;
+        for (int j = 0; j < dtype.lanes(); ++j) {
+          lanes.push_back(builder_->MakeValue(spv::OpCompositeExtract, scalar_type, extracted,
+                                              i * dtype.lanes() + j));
+        }
+        auto value = dtype.lanes() == 1 ? lanes[0] : builder_->Concat(lanes);
+        builder_->MakeInst(spv::OpStore, ptr, value);
+      }
+    }
+    if (construct) {
+      auto value = builder_->MakeValue(spv::OpCompositeConstruct, array_type, elements);
+      auto matrix = builder_->MakeValue(spv::OpCompositeConstructCoopMatQCOM, info.stype, value);
+      builder_->MakeInst(spv::OpStore, fragment_ptr, matrix);
+    }
+#endif
+    return spirv::Value();
   } else if (op->op.same_as(gpu_load_matrix_sync_op)) {
     TVM_FFI_ICHECK_EQ(op->args.size(), 8U);
     const VarObj* buffer_node = AsBufferVarObj(op->args[0]);
@@ -558,12 +712,23 @@ spirv::Value CodeGenSPIRV::Dispatch_(const CallObj* op) {
     spirv::Value dst_ptr =
         builder_->StructArrayAccess(dst_ptr_type, var_map_[buffer_node], MakeValue(dst_index));
     spirv::Value src_ptr = MakeValue(op->args[5]);
-    spirv::SType type_bool = builder_->GetSType(PrimType::Bool());
-    spirv::Value t_val = builder_->UIntImm(type_bool, 1);
-    spirv::Value f_val = builder_->UIntImm(type_bool, 0);
-    spirv::Value loaded =
-        builder_->MakeValue(spv::OpCooperativeMatrixLoadNV, fragment_type, src_ptr, stride_val,
-                            (layout != "row_major") ? t_val : f_val);
+    spirv::Value loaded;
+    if (spirv_support_.supports_khr_cooperative_matrix) {
+#ifdef TVM_SPIRV_KHR_COOPERATIVE_MATRIX
+      auto memory_layout = builder_->IntImm(type_int, layout == "row_major" ? 0 : 1);
+      uint32_t mask = src_ptr.stype.storage_class == spv::StorageClassFunction
+                          ? spv::MemoryAccessMaskNone
+                          : spv::MemoryAccessNonPrivatePointerMask;
+      loaded = builder_->MakeValue(spv::OpCooperativeMatrixLoadKHR, fragment_type, src_ptr,
+                                   memory_layout, stride_val, mask);
+#endif
+    } else {
+      spirv::SType type_bool = builder_->GetSType(PrimType::Bool());
+      spirv::Value t_val = builder_->UIntImm(type_bool, 1);
+      spirv::Value f_val = builder_->UIntImm(type_bool, 0);
+      loaded = builder_->MakeValue(spv::OpCooperativeMatrixLoadNV, fragment_type, src_ptr,
+                                   stride_val, (layout != "row_major") ? t_val : f_val);
+    }
     builder_->MakeInst(spv::OpStore, dst_ptr, loaded, spv::MemoryAccessMaskNone);
     return spirv::Value();
   } else if (op->op.same_as(gpu_mma_sync_op)) {
@@ -601,8 +766,48 @@ spirv::Value CodeGenSPIRV::Dispatch_(const CallObj* op) {
     spirv::Value loaded_a = builder_->MakeValue(spv::OpLoad, fragment_type_a, ptr_a, mask);
     spirv::Value loaded_b = builder_->MakeValue(spv::OpLoad, fragment_type_b, ptr_b, mask);
     spirv::Value loaded_c = builder_->MakeValue(spv::OpLoad, fragment_type_c, ptr_c, mask);
-    spirv::Value result = builder_->MakeValue(spv::OpCooperativeMatrixMulAddNV, fragment_type_d,
-                                              loaded_a, loaded_b, loaded_c);
+    if (spirv_support_.supports_khr_cooperative_matrix) {
+      PrimType a_type = GetElementDataType(buffer_a);
+      PrimType c_type = GetElementDataType(buffer_c);
+      bool matching_float = a_type.MatchesCode(DLDataTypeCode::kDLFloat) && a_type == c_type;
+      bool mixed_float = a_type == PrimType::Float(16) && c_type == PrimType::Float(32);
+      bool integer = a_type.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                     a_type.bits() == 8 &&
+                     c_type.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt) &&
+                     c_type.bits() == 32;
+      TVM_FFI_CHECK(a_type == GetElementDataType(buffer_b) &&
+                        c_type == GetElementDataType(buffer_d) &&
+                        (matching_float || mixed_float || integer),
+                    ValueError)
+          << "Unsupported KHR cooperative matrix multiply type profile";
+    }
+    auto opcode = spv::OpCooperativeMatrixMulAddNV;
+#ifdef TVM_SPIRV_KHR_COOPERATIVE_MATRIX
+    if (spirv_support_.supports_khr_cooperative_matrix) opcode = spv::OpCooperativeMatrixMulAddKHR;
+#endif
+    spirv::Value result;
+#ifdef TVM_SPIRV_KHR_COOPERATIVE_MATRIX
+    if (spirv_support_.supports_khr_cooperative_matrix &&
+        GetElementDataType(buffer_a).MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt)) {
+      uint32_t operands = 0;
+      if (GetElementDataType(buffer_a).MatchesCode(DLDataTypeCode::kDLInt)) {
+        operands |= spv::CooperativeMatrixOperandsMatrixASignedComponentsKHRMask;
+      }
+      if (GetElementDataType(buffer_b).MatchesCode(DLDataTypeCode::kDLInt)) {
+        operands |= spv::CooperativeMatrixOperandsMatrixBSignedComponentsKHRMask;
+      }
+      if (GetElementDataType(buffer_c).MatchesCode(DLDataTypeCode::kDLInt)) {
+        operands |= spv::CooperativeMatrixOperandsMatrixCSignedComponentsKHRMask;
+      }
+      if (GetElementDataType(buffer_d).MatchesCode(DLDataTypeCode::kDLInt)) {
+        operands |= spv::CooperativeMatrixOperandsMatrixResultSignedComponentsKHRMask;
+      }
+      result = builder_->MakeValue(opcode, fragment_type_d, loaded_a, loaded_b, loaded_c, operands);
+    } else
+#endif
+    {
+      result = builder_->MakeValue(opcode, fragment_type_d, loaded_a, loaded_b, loaded_c);
+    }
     builder_->MakeInst(spv::OpStore, ptr_d, result, spv::MemoryAccessMaskNone);
     return spirv::Value();
   } else if (op->op.same_as(gpu_store_matrix_sync_op)) {
@@ -622,11 +827,22 @@ spirv::Value CodeGenSPIRV::Dispatch_(const CallObj* op) {
         builder_->StructArrayAccess(ptr_type, var_map_[buffer_node], MakeValue(index));
     uint32_t mask = spv::MemoryAccessMaskNone;
     spirv::Value loaded = builder_->MakeValue(spv::OpLoad, fragment_type, ptr, mask);
-    spirv::SType type_bool = builder_->GetSType(PrimType::Bool());
-    spirv::Value t_val = builder_->UIntImm(type_bool, 1);
-    spirv::Value f_val = builder_->UIntImm(type_bool, 0);
-    builder_->MakeInst(spv::OpCooperativeMatrixStoreNV, dst_ptr, loaded, stride_val,
-                       (layout != "row_major") ? t_val : f_val);
+    if (spirv_support_.supports_khr_cooperative_matrix) {
+#ifdef TVM_SPIRV_KHR_COOPERATIVE_MATRIX
+      auto memory_layout = builder_->IntImm(type_int, layout == "row_major" ? 0 : 1);
+      uint32_t memory_mask = dst_ptr.stype.storage_class == spv::StorageClassFunction
+                                 ? spv::MemoryAccessMaskNone
+                                 : spv::MemoryAccessNonPrivatePointerMask;
+      builder_->MakeInst(spv::OpCooperativeMatrixStoreKHR, dst_ptr, loaded, memory_layout,
+                         stride_val, memory_mask);
+#endif
+    } else {
+      spirv::SType type_bool = builder_->GetSType(PrimType::Bool());
+      spirv::Value t_val = builder_->UIntImm(type_bool, 1);
+      spirv::Value f_val = builder_->UIntImm(type_bool, 0);
+      builder_->MakeInst(spv::OpCooperativeMatrixStoreNV, dst_ptr, loaded, stride_val,
+                         (layout != "row_major") ? t_val : f_val);
+    }
     return spirv::Value();
   } else if (op->op.same_as(tirx::address_of_op())) {
     const TensorLoadObj* load = op->args[0].as<TensorLoadObj>();
@@ -696,6 +912,12 @@ spirv::Value CodeGenSPIRV::Dispatch_(const TensorLoadObj* op) {
   if (info.is_volatile) {
     mask |= spv::MemoryAccessVolatileMask;
   }
+#ifdef TVM_SPIRV_KHR_COOPERATIVE_MATRIX
+  if (spirv_support_.supports_khr_cooperative_matrix &&
+      buffer.stype.storage_class != spv::StorageClassFunction) {
+    mask |= spv::MemoryAccessNonPrivatePointerMask;
+  }
+#endif
 
   if (desired_read_type == info.element_type) {
     // Requested a single value from an array.  This may be a scalar load
@@ -779,6 +1001,12 @@ void CodeGenSPIRV::Dispatch_(const TensorStoreObj* op) {
   if (info.is_volatile) {
     mask |= spv::MemoryAccessVolatileMask;
   }
+#ifdef TVM_SPIRV_KHR_COOPERATIVE_MATRIX
+  if (spirv_support_.supports_khr_cooperative_matrix &&
+      buffer.stype.storage_class != spv::StorageClassFunction) {
+    mask |= spv::MemoryAccessNonPrivatePointerMask;
+  }
+#endif
 
   if (value_type == info.element_type) {
     // Requested store of a single value.  This may be a scalar store
@@ -1087,7 +1315,14 @@ spirv::SType CodeGenSPIRV::GetFragmentSType(const VarObj* buffer, const PrimType
   const std::string& shape_str = fragment_info_.at(buffer).shape;
   std::pair<int32_t, int32_t> dim = GetWmmaFragmentDimSize(shape_str, scope);
   int64_t size = dim.first * dim.second;
-  spirv::SType stype = builder_->GetSType(dtype.WithLanes(size), dim.first, dim.second);
+  uint32_t use = UINT32_MAX;
+#ifdef TVM_SPIRV_KHR_COOPERATIVE_MATRIX
+  use = scope == runtime::MemoryScope::Get("wmma.matrix_a") ? spv::CooperativeMatrixUseMatrixAKHR
+        : scope == runtime::MemoryScope::Get("wmma.matrix_b")
+            ? spv::CooperativeMatrixUseMatrixBKHR
+            : spv::CooperativeMatrixUseMatrixAccumulatorKHR;
+#endif
+  spirv::SType stype = builder_->GetSType(dtype.WithLanes(size), dim.first, dim.second, use);
   fragment_info_[buffer].stype = stype;
   return stype;
 }

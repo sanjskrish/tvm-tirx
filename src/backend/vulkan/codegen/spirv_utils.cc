@@ -58,7 +58,9 @@ class SPIRVTools {
     if (target->kind->name == "opencl") {
       validation_version = SPV_ENV_OPENCL_2_2;
     } else {
-      if (vulkan_version >= VK_API_VERSION_1_2) {
+      if (vulkan_version >= VK_MAKE_VERSION(1, 3, 0)) {
+        validation_version = SPV_ENV_VULKAN_1_3;
+      } else if (vulkan_version >= VK_API_VERSION_1_2) {
         validation_version = SPV_ENV_VULKAN_1_2;
       } else if (vulkan_version >= VK_API_VERSION_1_1 && spirv_version >= 0x10400) {
         validation_version = SPV_ENV_VULKAN_1_1_SPIRV_1_4;

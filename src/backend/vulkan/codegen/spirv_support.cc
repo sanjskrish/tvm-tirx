@@ -79,6 +79,44 @@ SPIRVSupport::SPIRVSupport(tvm::Target target) {
   // Check whether cooperative matrix is enabled in the target string.
   supports_cooperative_matrix =
       target->GetAttr<bool>("supports_cooperative_matrix").value_or(supports_cooperative_matrix);
+  supports_khr_cooperative_matrix =
+      target->GetAttr<bool>("supports_khr_cooperative_matrix").value_or(false);
+  supports_workgroup_memory_explicit_layout =
+      target->GetAttr<bool>("supports_workgroup_memory_explicit_layout").value_or(false);
+  supports_workgroup_memory_explicit_layout_16bit_access =
+      target->GetAttr<bool>("supports_workgroup_memory_explicit_layout_16bit_access")
+          .value_or(false);
+  supports_qcom_cooperative_matrix_conversion =
+      target->GetAttr<bool>("supports_qcom_cooperative_matrix_conversion").value_or(false);
+  TVM_FFI_CHECK(!supports_qcom_cooperative_matrix_conversion || supports_khr_cooperative_matrix,
+                ValueError)
+      << "QCOM cooperative matrix conversion requires supports_khr_cooperative_matrix";
+  TVM_FFI_CHECK(!supports_khr_cooperative_matrix || max_spirv_version >= 0x10300, ValueError)
+      << "KHR cooperative matrices require max_spirv_version >= 0x10300";
+  TVM_FFI_CHECK(max_spirv_version <= 0x10600, ValueError)
+      << "Vulkan codegen currently supports SPIR-V 1.0 through 1.6; KHR matrices support SPIR-V "
+         "1.3 through 1.6";
+  TVM_FFI_CHECK(device_type != kDLVulkan || max_spirv_version < 0x10600 ||
+                    vulkan_api_version >= ((1U << 22) | (3U << 12)),
+                ValueError)
+      << "SPIR-V 1.6 requires Vulkan 1.3 or later";
+  TVM_FFI_CHECK(!supports_workgroup_memory_explicit_layout_16bit_access ||
+                    supports_workgroup_memory_explicit_layout,
+                ValueError)
+      << "16-bit workgroup memory explicit layout requires general explicit layout support";
+#ifndef TVM_SPIRV_KHR_COOPERATIVE_MATRIX
+  TVM_FFI_CHECK(!supports_khr_cooperative_matrix, ValueError)
+      << "KHR cooperative matrices are not supported by the build's SPIR-V headers";
+#endif
+#ifndef TVM_SPIRV_QCOM_COOPERATIVE_MATRIX_CONVERSION
+  TVM_FFI_CHECK(!supports_qcom_cooperative_matrix_conversion, ValueError)
+      << "QCOM cooperative matrix conversion is not supported by the build's SPIR-V headers";
+#endif
+  subgroup_size = target->GetAttr<int64_t>("thread_warp_size").value_or(1);
+  TVM_FFI_CHECK(!supports_qcom_cooperative_matrix_conversion ||
+                    (subgroup_size > 1 && (subgroup_size & (subgroup_size - 1)) == 0),
+                ValueError)
+      << "QCOM conversion requires a power-of-two thread_warp_size greater than one";
 }
 
 }  // namespace codegen

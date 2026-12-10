@@ -296,6 +296,16 @@ struct SPIRVSupport {
    */
 
   bool supports_cooperative_matrix{false};
+  /*! \brief KHR cooperative matrices, using the Vulkan memory model. */
+  bool supports_khr_cooperative_matrix{false};
+  /*! \brief Workgroup Block layout and 16-bit members from
+   * SPV_KHR_workgroup_memory_explicit_layout. */
+  bool supports_workgroup_memory_explicit_layout{false};
+  bool supports_workgroup_memory_explicit_layout_16bit_access{false};
+  /*! \brief QCOM array conversions for KHR cooperative matrices. */
+  bool supports_qcom_cooperative_matrix_conversion{false};
+  /*! \brief Subgroup size used to validate QCOM conversion dimensions. */
+  int64_t subgroup_size{1};
 };
 
 }  // namespace codegen
